@@ -1,0 +1,16 @@
+# Self-install dogfooding — the harness installs itself into .claude/ for local use
+.claude/
+
+# devkit runtime state
+.devkit/
+.devkit*/
+
+# Python
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+
+# macOS
+.DS_Store

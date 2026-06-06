@@ -1,0 +1,20 @@
+{
+  "name": "dat-devkit",
+  "description": "Personal Claude Code harness: clean-code rules, security guards, git discipline, GitHub PR workflow, and engineering skills",
+  "version": "1.0.0",
+  "author": {
+    "name": "Dat Nguyen"
+  },
+  "homepage": "https://github.com/datj9/dat-devkit",
+  "repository": "https://github.com/datj9/dat-devkit",
+  "license": "MIT",
+  "keywords": [
+    "devkit",
+    "harness",
+    "claude-code",
+    "hooks",
+    "code-review",
+    "tdd",
+    "github"
+  ]
+}

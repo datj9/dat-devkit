@@ -1,0 +1,22 @@
+{
+  "name": "dat-devkit",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "A personal Claude Code engineering harness — rules, hooks, agents, and skills that enforce engineering discipline on every project. GitHub-native, ticket-optional, plug-and-play extras.",
+  "license": "MIT",
+  "author": "Dat Nguyen",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/datj9/dat-devkit"
+  },
+  "homepage": "https://github.com/datj9/dat-devkit",
+  "keywords": [
+    "devkit",
+    "harness",
+    "claude-code",
+    "hooks",
+    "code-review",
+    "tdd",
+    "github"
+  ]
+}

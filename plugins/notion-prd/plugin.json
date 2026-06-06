@@ -1,0 +1,10 @@
+{
+  "name": "notion-prd",
+  "description": "Author and update product requirement documents (PRDs) in Notion via the Notion MCP server.",
+  "requires": ["Notion MCP"],
+  "adds": {
+    "skills": ["prd-authoring"],
+    "rules": [],
+    "hooks": []
+  }
+}

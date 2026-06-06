@@ -1,0 +1,10 @@
+{
+  "name": "gitlab",
+  "description": "GitLab merge request creation via the glab CLI or a GitLab MCP server.",
+  "requires": ["glab CLI"],
+  "adds": {
+    "skills": ["gitlab-pr"],
+    "rules": [],
+    "hooks": []
+  }
+}

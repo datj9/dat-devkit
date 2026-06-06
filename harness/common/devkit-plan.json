@@ -1,0 +1,32 @@
+{
+  "_comment": "dat-devkit project config. Statusline token budgets + git workflow conventions. Edit to fit your Claude plan and your branch/commit conventions. Tickets are optional by default — flip ticket_required to true to enforce them.",
+  "_plans": {
+    "max_5x":  { "session_tokens":  44000000, "weekly_tokens":  880000000 },
+    "max_20x": { "session_tokens": 176000000, "weekly_tokens": 3520000000 },
+    "team":    { "session_tokens":  22000000, "weekly_tokens":  440000000 }
+  },
+  "session_tokens": 44000000,
+  "weekly_tokens": 880000000,
+
+  "_git_workflow_comment": "Used by validate-branch-name.sh, validate-commit-msg.sh, and the /pr skill. GitHub-native and ticket-OPTIONAL by default. ticket_required=false means branches/commits do NOT need a ticket id. Set ticket_required=true to enforce one. ticket_pattern is an ERE regex matching the ticket-id portion (e.g. GH-42 or ABC-123), used only when ticket_required is true.",
+  "git_workflow": {
+    "ticket_required": false,
+    "branch_types": [
+      "feat", "fix", "docs", "style", "refactor", "perf",
+      "test", "build", "ci", "chore", "revert", "hotfix"
+    ],
+    "commit_types": [
+      "feat", "fix", "docs", "style", "refactor", "perf",
+      "test", "build", "ci", "chore", "revert"
+    ],
+    "ticket_pattern": "[A-Z]+-[0-9]+",
+    "ticket_examples": ["GH-42", "ABC-123"],
+    "ticket_prefixes_doc": "Tickets are optional. Set ticket_required=true to enforce a ticket id in every branch/commit. See: .claude/rules/git-workflow.md",
+    "branch_examples": ["feat/add-oauth", "fix/null-crash", "feat/GH-42"],
+    "commit_examples": [
+      "feat(auth): add JWT refresh token endpoint",
+      "fix: handle null pointer in parser",
+      "chore: bump deps"
+    ]
+  }
+}
