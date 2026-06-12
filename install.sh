@@ -4,8 +4,8 @@
 #
 # Targets:
 #   claude  (default) — .claude/ with rules, hooks, skills, agents, bin
-#   codex             — .codex/  with AGENTS.md  (concatenated rules)
-#   gemini            — .gemini/ with GEMINI.md  (concatenated rules)
+#   codex             — .codex/  with AGENTS.md + skill directories
+#   gemini            — .gemini/ with GEMINI.md + skill directories
 #   hermes            — .hermes/ with rules, agents, workflows, config,
 #                       AGENTS.md at repo root, and real git hooks symlinked
 #                       into .git/hooks/ (pre-commit, commit-msg, pre-push)
@@ -195,6 +195,77 @@ build_rules_bundle() {
   done
 }
 
+# Install codex skills into the Codex target. Core skills come from
+# harness/codex/skills/; optional plugins contribute from
+# plugins/<name>/skills-codex/. The directory layout is just "<skill>/SKILL.md"
+# so a project that points Codex at .codex/ picks them up automatically.
+install_codex_skills() {
+  local dest="$PROJECT/.codex"
+  [ -d "$SCRIPT_DIR/harness/codex/skills" ] || return 0
+
+  # Shared reference docs (github-access, context-doc) live beside skills and
+  # are linked from SKILL.md bodies as ../_shared/<file>.
+  if [ -d "$SCRIPT_DIR/harness/codex/_shared" ]; then
+    run_or_preview "cp -r harness/codex/_shared -> .codex/_shared/" \
+      "mkdir -p \"$dest/_shared\" && cp -r \"$SCRIPT_DIR/harness/codex/_shared/\"* \"$dest/_shared/\""
+  fi
+
+  for s in "$SCRIPT_DIR/harness/codex/skills/"*; do
+    [ -d "$s" ] || continue
+    local name
+    name="$(basename "$s")"
+    run_or_preview "cp -r harness/codex/skills/$name -> .codex/$name/" \
+      "mkdir -p \"$dest/$name\" && cp -r \"$SCRIPT_DIR/harness/codex/skills/$name/\"* \"$dest/$name/\""
+  done
+
+  for plugin in "${PLUGINS[@]}"; do
+    local psrc="$SCRIPT_DIR/plugins/$plugin/skills-codex"
+    [ -d "$psrc" ] || continue
+    for s in "$psrc/"*; do
+      [ -d "$s" ] || continue
+      local name
+      name="$(basename "$s")"
+      run_or_preview "cp -r plugins/$plugin/skills-codex/$name -> .codex/$name/" \
+        "mkdir -p \"$dest/$name\" && cp -r \"$psrc/$name/\"* \"$dest/$name/\""
+    done
+  done
+}
+
+# Install codex-format skills into the Gemini target. Skills live under
+# .gemini/<name>/SKILL.md and are picked up by the Gemini CLI in the same
+# way Codex picks them up from .codex/.
+install_gemini_skills() {
+  local dest="$PROJECT/.gemini"
+  [ -d "$SCRIPT_DIR/harness/codex/skills" ] || return 0
+
+  # Shared reference docs (github-access, context-doc) live beside skills and
+  # are linked from SKILL.md bodies as ../_shared/<file>.
+  if [ -d "$SCRIPT_DIR/harness/codex/_shared" ]; then
+    run_or_preview "cp -r harness/codex/_shared -> .gemini/_shared/" \
+      "mkdir -p \"$dest/_shared\" && cp -r \"$SCRIPT_DIR/harness/codex/_shared/\"* \"$dest/_shared/\""
+  fi
+
+  for s in "$SCRIPT_DIR/harness/codex/skills/"*; do
+    [ -d "$s" ] || continue
+    local name
+    name="$(basename "$s")"
+    run_or_preview "cp -r harness/codex/skills/$name -> .gemini/$name/" \
+      "mkdir -p \"$dest/$name\" && cp -r \"$SCRIPT_DIR/harness/codex/skills/$name/\"* \"$dest/$name/\""
+  done
+
+  for plugin in "${PLUGINS[@]}"; do
+    local psrc="$SCRIPT_DIR/plugins/$plugin/skills-codex"
+    [ -d "$psrc" ] || continue
+    for s in "$psrc/"*; do
+      [ -d "$s" ] || continue
+      local name
+      name="$(basename "$s")"
+      run_or_preview "cp -r plugins/$plugin/skills-codex/$name -> .gemini/$name/" \
+        "mkdir -p \"$dest/$name\" && cp -r \"$psrc/$name/\"* \"$dest/$name/\""
+    done
+  done
+}
+
 # Install opt-in plugins into the Claude target. Each plugin contributes any of
 # skills/, rules/, hooks/ and declares external prerequisites in `requires`.
 install_plugins() {
@@ -372,8 +443,10 @@ install_codex() {
   local dest="$PROJECT/.codex"
   echo "Installing dat-devkit ($LANG_LABEL) into $dest/"
   echo ""
-  echo "Note: Codex supports AGENTS.md for instructions only."
-  echo "      Hooks, skills, agents, and plugins are Claude Code features — skipped."
+  echo "Note: Codex supports AGENTS.md for instructions and skill directories"
+  echo "      (one folder per skill, each with a SKILL.md). Hooks, agents, and"
+  echo "      Claude-only sub-agent dispatch are not available — skills drive"
+  echo "      multi-phase work directly in-session."
   echo ""
 
   run_or_preview "mkdir -p .codex/" "mkdir -p \"$dest\""
@@ -395,10 +468,22 @@ install_codex() {
     } > "$dest/AGENTS.md"
   fi
 
+  echo "-> Skills (core + any --with plugins)..."
+  install_codex_skills
+
   echo ""
   if [ "$DRY_RUN" = false ]; then
-    echo "Done! AGENTS.md written to $dest/"
-    echo "  $(wc -l < "$dest/AGENTS.md") lines"
+    echo "Done! dat-devkit installed in $dest/"
+    echo "  AGENTS.md: $(wc -l < "$dest/AGENTS.md") lines"
+    if [ -d "$dest" ]; then
+      local skill_count
+      skill_count=$(find "$dest" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+      echo "  Skills:    $skill_count"
+      for s in "$dest"/*/; do
+        [ -d "$s" ] || continue
+        echo "    - $(basename "$s")"
+      done
+    fi
   else
     echo "[dry-run] No files written."
   fi
@@ -410,8 +495,9 @@ install_gemini() {
   local dest="$PROJECT/.gemini"
   echo "Installing dat-devkit ($LANG_LABEL) into $dest/"
   echo ""
-  echo "Note: Gemini CLI supports GEMINI.md for instructions only."
-  echo "      Hooks, skills, agents, and plugins are Claude Code features — skipped."
+  echo "Note: Gemini CLI supports GEMINI.md for instructions and skill"
+  echo "      directories (one folder per skill, each with a SKILL.md). The"
+  echo "      same skill layout Codex uses is reused here."
   echo ""
 
   run_or_preview "mkdir -p .gemini/" "mkdir -p \"$dest\""
@@ -433,10 +519,22 @@ install_gemini() {
     } > "$dest/GEMINI.md"
   fi
 
+  echo "-> Skills (core + any --with plugins)..."
+  install_gemini_skills
+
   echo ""
   if [ "$DRY_RUN" = false ]; then
-    echo "Done! GEMINI.md written to $dest/"
-    echo "  $(wc -l < "$dest/GEMINI.md") lines"
+    echo "Done! dat-devkit installed in $dest/"
+    echo "  GEMINI.md: $(wc -l < "$dest/GEMINI.md") lines"
+    if [ -d "$dest" ]; then
+      local skill_count
+      skill_count=$(find "$dest" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+      echo "  Skills:    $skill_count"
+      for s in "$dest"/*/; do
+        [ -d "$s" ] || continue
+        echo "    - $(basename "$s")"
+      done
+    fi
   else
     echo "[dry-run] No files written."
   fi
