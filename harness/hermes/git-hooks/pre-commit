@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# dat-devkit git pre-commit hook.
+#
+# Runs on every `git commit`. Two checks:
+#   1. Branch-name validation against .hermes/devkit-plan.json git_workflow.
+#      Failing branches block the commit at the source.
+#   2. Secrets scan on staged files. Blocks commit if hardcoded secrets are
+#      detected.
+#
+# Escape hatches:
+#   git commit --no-verify    skips ALL git hooks (last resort).
+#   touch .hermes/.devkit/precommit-skip   skip JUST this hook persistently.
+#   DEVKIT_PRECOMMIT_SKIP=1 git commit ... skip for one invocation.
+
+set -u
+
+# Resolve $0 through any symlink so we can find _lib.sh alongside the real
+# script (when git invokes us, $0 is the .git/hooks/<name> symlink — its
+# dirname is .git/hooks/, not .hermes/git-hooks/ where the lib lives).
+_devkit_real_path() {
+  local target="$1"
+  while [ -L "$target" ]; do
+    local link
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target="$link" ;;
+      *)  target="$(cd "$(dirname "$target")" && pwd)/$link" ;;
+    esac
+  done
+  printf '%s' "$target"
+}
+SCRIPT_PATH="$(_devkit_real_path "$0")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+# shellcheck source=_lib.sh
+. "$SCRIPT_DIR/_lib.sh"
+
+devkit_init
+HOOK="pre-commit"
+
+# Escape hatch: env var or sentinel file
+if [ "${DEVKIT_PRECOMMIT_SKIP:-0}" = "1" ] || [ -f "$DEVKIT_REPO_ROOT/.hermes/.devkit/precommit-skip" ]; then
+  devkit_hook_log "$HOOK" allowed "skipped via DEVKIT_PRECOMMIT_SKIP or sentinel file"
+  exit 0
+fi
+
+# ─── 1. Branch-name validation ────────────────────────────────────────
+# We can't catch `git checkout -b` (that fires a different hook), but we can
+# catch commits authored on a bad-name branch — same effect, just one step later.
+
+BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+
+if [ -n "$BRANCH" ]; then
+  DEFAULT_BRANCH_TYPES="feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|hotfix"
+  DEFAULT_TICKET_PATTERN="[A-Z]+-[0-9]+"
+  DEFAULT_TICKET_REQUIRED="false"
+  DEFAULT_BRANCH_EXAMPLES="feat/add-oauth, fix/null-crash, feat/GH-42"
+
+  BRANCH_TYPES="$DEFAULT_BRANCH_TYPES"
+  TICKET_PATTERN="$DEFAULT_TICKET_PATTERN"
+  TICKET_REQUIRED="$DEFAULT_TICKET_REQUIRED"
+  BRANCH_EXAMPLES="$DEFAULT_BRANCH_EXAMPLES"
+
+  if [ -f "$DEVKIT_PLAN_JSON" ] && devkit_have_jq; then
+    CFG=$(devkit_jq_get '.git_workflow.branch_types | map(select(type=="string" and test("^[A-Za-z0-9_-]+$"))) | join("|")')
+    [ -n "$CFG" ] && BRANCH_TYPES="$CFG"
+    CFG=$(devkit_jq_get '.git_workflow.ticket_pattern')
+    [ -n "$CFG" ] && TICKET_PATTERN="$CFG"
+    CFG=$(devkit_jq_get 'if .git_workflow.ticket_required == true then "true" elif .git_workflow.ticket_required == false then "false" else empty end')
+    [ -n "$CFG" ] && TICKET_REQUIRED="$CFG"
+    CFG=$(devkit_jq_get '.git_workflow.branch_examples | map(select(type=="string" and length>0)) | join(", ")')
+    [ -n "$CFG" ] && BRANCH_EXAMPLES="$CFG"
+  fi
+
+  # Skip validation for master/main/develop — protected branch enforcement
+  # belongs in pre-push, not here.
+  case "$BRANCH" in
+    master|main|develop|trunk) SKIP_BRANCH_CHECK=1 ;;
+    *) SKIP_BRANCH_CHECK=0 ;;
+  esac
+
+  if [ "$SKIP_BRANCH_CHECK" = "0" ]; then
+    if [ "$TICKET_REQUIRED" = "true" ]; then
+      PATTERN="^($BRANCH_TYPES)/($TICKET_PATTERN)$"
+      REQUIRED_DESC="<type>/<ticket-id>"
+    else
+      PATTERN="^($BRANCH_TYPES)/[A-Za-z0-9][A-Za-z0-9._/-]*$"
+      REQUIRED_DESC="<type>/<short-kebab-desc> (or <type>/<ticket-id>)"
+    fi
+
+    if ! echo "$BRANCH" | grep -qE "$PATTERN"; then
+      devkit_fail "Invalid branch name: '$BRANCH'"
+      printf '  Required: %s\n' "$REQUIRED_DESC" >&2
+      [ "$TICKET_REQUIRED" = "true" ] && printf '  Ticket pattern: %s\n' "$TICKET_PATTERN" >&2
+      printf '  Valid types: %s\n' "$(echo "$BRANCH_TYPES" | tr '|' ', ')" >&2
+      printf '  Examples: %s\n' "$BRANCH_EXAMPLES" >&2
+      printf '  See: .hermes/rules/git-workflow.md\n' >&2
+      printf '\n  Rename: git branch -m %s <new-name>\n' "$BRANCH" >&2
+      devkit_hook_log "$HOOK" blocked "invalid branch name: $BRANCH"
+      exit 1
+    fi
+  fi
+fi
+
+# ─── 2. Secrets scan on staged content ────────────────────────────────
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)
+
+if [ -z "$STAGED" ]; then
+  devkit_hook_log "$HOOK" allowed "no staged files"
+  exit 0
+fi
+
+ERRORS=0
+ALLOWLIST="test|mock|example|placeholder|your_|<[^>]+>|os\.environ|getenv|get_settings|process\.env|config\."
+
+while IFS= read -r FILE; do
+  [ -f "$FILE" ] || continue
+
+  # Skip binary files
+  case "$(file -b --mime-encoding "$FILE" 2>/dev/null)" in
+    binary) continue ;;
+  esac
+
+  CONTENT=$(git show ":$FILE" 2>/dev/null)
+  [ -z "$CONTENT" ] && continue
+
+  # key=value style secrets
+  if echo "$CONTENT" | \
+    grep -nEi -- "(api_key|secret_key|password|passwd|token|private_key|access_key|secret)\s*[=:]\s*['\"][^'\"]{8,}['\"]" | \
+    grep -vEi -- "$ALLOWLIST" >/dev/null; then
+    devkit_fail "Potential hardcoded secret in $FILE (key=value pattern)"
+    ERRORS=1
+  fi
+
+  # AWS access key IDs
+  if echo "$CONTENT" | grep -nE -- "AKIA[0-9A-Z]{16}" >/dev/null; then
+    devkit_fail "Potential AWS access key in $FILE"
+    ERRORS=1
+  fi
+
+  # AWS secret access keys (40-char base62 after known field names)
+  if echo "$CONTENT" | \
+    grep -nEi -- "aws_secret_access_key\s*[=:]\s*['\"]?[A-Za-z0-9/+]{40}['\"]?" | \
+    grep -vEi -- "$ALLOWLIST" >/dev/null; then
+    devkit_fail "Potential AWS secret key in $FILE"
+    ERRORS=1
+  fi
+
+  # GCP API keys
+  if echo "$CONTENT" | grep -nE -- "AIza[0-9A-Za-z_-]{35}" >/dev/null; then
+    devkit_fail "Potential GCP API key in $FILE"
+    ERRORS=1
+  fi
+
+  # GitHub tokens (classic and fine-grained)
+  if echo "$CONTENT" | grep -nE -- "gh[pors]_[A-Za-z0-9]{36,}" >/dev/null; then
+    devkit_fail "Potential GitHub token in $FILE"
+    ERRORS=1
+  fi
+
+  # Private key headers
+  if echo "$CONTENT" | grep -nE -- "-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----" >/dev/null; then
+    devkit_fail "Potential private key in $FILE"
+    ERRORS=1
+  fi
+
+  # URL-embedded tokens/passwords
+  if echo "$CONTENT" | \
+    grep -nEi -- "https?://[^@[:space:]]{8,}:[^@[:space:]]{8,}@" | \
+    grep -vEi -- "$ALLOWLIST" >/dev/null; then
+    devkit_fail "Potential credentials in URL in $FILE"
+    ERRORS=1
+  fi
+done <<< "$STAGED"
+
+if [ "$ERRORS" -ne 0 ]; then
+  printf '\n' >&2
+  devkit_fail "Secrets scan FAILED — commit blocked."
+  printf '  Use environment variables or a secret manager instead.\n' >&2
+  printf '  See: .hermes/rules/security.md\n' >&2
+  printf '  Override (only after manual review): DEVKIT_PRECOMMIT_SKIP=1 git commit ...\n' >&2
+  devkit_hook_log "$HOOK" blocked "secrets detected"
+  exit 1
+fi
+
+devkit_hook_log "$HOOK" allowed ""
+exit 0
