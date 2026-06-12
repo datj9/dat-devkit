@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# dat-devkit git commit-msg hook.
+#
+# Validates the commit message against .hermes/devkit-plan.json git_workflow.
+# Format: <type>(scope?): <subject>   (ticket id optional, e.g. [GH-42])
+#
+# Argv: $1 is the path to the commit message file (set by git).
+
+set -u
+
+# Resolve $0 through any symlink so we can find _lib.sh alongside the real
+# script (git invokes us via the .git/hooks/<name> symlink).
+_devkit_real_path() {
+  local target="$1"
+  while [ -L "$target" ]; do
+    local link
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target="$link" ;;
+      *)  target="$(cd "$(dirname "$target")" && pwd)/$link" ;;
+    esac
+  done
+  printf '%s' "$target"
+}
+SCRIPT_PATH="$(_devkit_real_path "$0")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+# shellcheck source=_lib.sh
+. "$SCRIPT_DIR/_lib.sh"
+
+devkit_init
+HOOK="commit-msg"
+
+MSG_FILE="$1"
+[ -f "$MSG_FILE" ] || exit 0
+
+# First non-comment, non-empty line is the subject
+SUBJECT=$(grep -vE '^\s*#' "$MSG_FILE" | grep -m1 -E '\S')
+
+# Empty / fixup / squash / merge commits → let git's own validation handle
+case "$SUBJECT" in
+  "") devkit_hook_log "$HOOK" allowed "empty subject — git will reject"; exit 0 ;;
+  "fixup! "*|"squash! "*|"amend! "*) devkit_hook_log "$HOOK" allowed "fixup/squash commit"; exit 0 ;;
+  "Merge "*|"Revert "*) devkit_hook_log "$HOOK" allowed "merge/revert"; exit 0 ;;
+esac
+
+DEFAULT_COMMIT_TYPES="feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert"
+DEFAULT_TICKET_PATTERN="[A-Z]+-[0-9]+"
+DEFAULT_EXAMPLES="feat(auth): add JWT refresh|fix: handle null bank code [GH-42]|chore: bump deps"
+
+COMMIT_TYPES="$DEFAULT_COMMIT_TYPES"
+TICKET_PATTERN="$DEFAULT_TICKET_PATTERN"
+EXAMPLES="$DEFAULT_EXAMPLES"
+
+if [ -f "$DEVKIT_PLAN_JSON" ] && devkit_have_jq; then
+  if ! jq -e . "$DEVKIT_PLAN_JSON" >/dev/null 2>&1; then
+    devkit_fail "Invalid JSON in $DEVKIT_PLAN_JSON — commit message validation skipped"
+    devkit_hook_log "$HOOK" allowed "invalid plan json"
+    exit 0
+  fi
+  CFG=$(devkit_jq_get '.git_workflow.commit_types | map(select(type=="string" and test("^[A-Za-z0-9_-]+$"))) | join("|")')
+  [ -n "$CFG" ] && COMMIT_TYPES="$CFG"
+  CFG=$(devkit_jq_get '.git_workflow.ticket_pattern')
+  [ -n "$CFG" ] && TICKET_PATTERN="$CFG"
+  CFG=$(devkit_jq_get '.git_workflow.commit_examples | map(select(type=="string" and length>0)) | join("|")')
+  [ -n "$CFG" ] && EXAMPLES="$CFG"
+fi
+
+PATTERN="^($COMMIT_TYPES)(\([^)]+\))?: .{1,100}$"
+
+if ! echo "$SUBJECT" | grep -qE "$PATTERN"; then
+  devkit_fail "Invalid commit message: '$SUBJECT'"
+  printf '  Required: <type>(scope?): <subject>  (ticket id optional, e.g. [GH-42])\n' >&2
+  printf '  Examples:\n' >&2
+  echo "$EXAMPLES" | tr '|' '\n' | sed 's/^/    /' >&2
+  printf '  Valid types: %s\n' "$(echo "$COMMIT_TYPES" | tr '|' ', ')" >&2
+  printf '  Edit .hermes/devkit-plan.json git_workflow to customize.\n' >&2
+  printf '  See: .hermes/rules/git-workflow.md\n' >&2
+  devkit_hook_log "$HOOK" blocked "invalid subject: $SUBJECT"
+  exit 1
+fi
+
+devkit_hook_log "$HOOK" allowed ""
+exit 0

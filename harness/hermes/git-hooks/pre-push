@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# dat-devkit git pre-push hook.
+#
+# Three checks:
+#   1. Block force-push (-f / --force / --force-with-lease) anywhere.
+#   2. Block direct push to protected branches (default: master, main).
+#   3. Run the project's fast test command. Block on failure or timeout.
+#
+# Escape hatches:
+#   git push --no-verify              skips ALL git hooks (last resort).
+#   DEVKIT_PREPUSH_SKIP=1 git push    skip JUST this hook for one invocation.
+#   touch .hermes/.devkit/prepush-skip   skip persistently.
+#   DEVKIT_PREPUSH_TIMEOUT=N          override test timeout (default 90s).
+#
+# Git invokes pre-push with: <remote-name> <remote-url> on argv,
+# and lines on stdin: <local-ref> <local-sha> <remote-ref> <remote-sha>
+
+set -u
+
+# Resolve $0 through any symlink so we can find _lib.sh alongside the real
+# script (git invokes us via the .git/hooks/<name> symlink).
+_devkit_real_path() {
+  local target="$1"
+  while [ -L "$target" ]; do
+    local link
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target="$link" ;;
+      *)  target="$(cd "$(dirname "$target")" && pwd)/$link" ;;
+    esac
+  done
+  printf '%s' "$target"
+}
+SCRIPT_PATH="$(_devkit_real_path "$0")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+# shellcheck source=_lib.sh
+. "$SCRIPT_DIR/_lib.sh"
+
+devkit_init
+HOOK="pre-push"
+
+# ─── Escape hatches ───────────────────────────────────────────────────
+SKIP=0
+[ "${DEVKIT_PREPUSH_SKIP:-0}" = "1" ] && SKIP=1
+[ -f "$DEVKIT_REPO_ROOT/.hermes/.devkit/prepush-skip" ] && SKIP=1
+if [ "$SKIP" = "1" ]; then
+  devkit_hook_log "$HOOK" allowed "skipped via DEVKIT_PREPUSH_SKIP or sentinel file"
+  exit 0
+fi
+
+REMOTE_NAME="${1:-origin}"
+
+# ─── 1. Detect force-push from parent process command line ────────────
+# Git doesn't pass argv flags into the pre-push hook, but we can read the
+# parent process's cmdline (Linux) or use ps (macOS) to detect --force.
+PARENT_PID=$PPID
+PARENT_CMD=""
+if [ -r "/proc/$PARENT_PID/cmdline" ]; then
+  PARENT_CMD=$(tr '\0' ' ' < "/proc/$PARENT_PID/cmdline" 2>/dev/null)
+elif command -v ps >/dev/null 2>&1; then
+  PARENT_CMD=$(ps -p "$PARENT_PID" -o args= 2>/dev/null)
+fi
+
+if [ -n "$PARENT_CMD" ]; then
+  case " $PARENT_CMD " in
+    *" --force "*|*" --force-with-lease "*|*" -f "*)
+      devkit_fail "Force-push detected. Push blocked."
+      printf '  Force-pushing rewrites history. Never run this without explicit\n' >&2
+      printf '  user consent. If the user asked for it, have them run it themselves.\n' >&2
+      printf '\n  Override (only with explicit approval): DEVKIT_PREPUSH_SKIP=1 git push --force\n' >&2
+      devkit_hook_log "$HOOK" blocked "force-push detected"
+      exit 1
+      ;;
+  esac
+fi
+
+# ─── 2. Protected-branch check ────────────────────────────────────────
+# Read stdin: each line is "<local-ref> <local-sha> <remote-ref> <remote-sha>"
+# We collect the unique set of remote branches being pushed to.
+
+PROTECTED_DEFAULT="master main"
+PROTECTED="$PROTECTED_DEFAULT"
+if [ -f "$DEVKIT_PLAN_JSON" ] && devkit_have_jq; then
+  CFG=$(devkit_jq_get '.git_workflow.protected_branches | map(select(type=="string" and length>0)) | join(" ")')
+  [ -n "$CFG" ] && PROTECTED="$CFG"
+fi
+
+REMOTE_BRANCHES=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "$remote_ref" ] && continue
+  # remote_ref looks like refs/heads/<branch>
+  branch="${remote_ref#refs/heads/}"
+  REMOTE_BRANCHES="$REMOTE_BRANCHES $branch"
+done
+
+for branch in $REMOTE_BRANCHES; do
+  for proto in $PROTECTED; do
+    if [ "$branch" = "$proto" ]; then
+      devkit_fail "Direct push to protected branch \"$branch\" is forbidden."
+      printf '  All changes to {%s} must go through a pull request.\n' "$PROTECTED" >&2
+      printf '\n  Open a PR from your feature branch instead:\n' >&2
+      printf '    1. Push your feature branch:  git push -u %s <your-branch>\n' "$REMOTE_NAME" >&2
+      printf '    2. Open a PR targeting %s:    gh pr create  (or run the `pr` workflow)\n' "$branch" >&2
+      printf '\n  Edit .hermes/devkit-plan.json git_workflow.protected_branches to change this list.\n' >&2
+      devkit_hook_log "$HOOK" blocked "direct push to $branch"
+      exit 1
+    fi
+  done
+done
+
+# ─── 3. Run tests with timeout ────────────────────────────────────────
+TIMEOUT="${DEVKIT_PREPUSH_TIMEOUT:-90}"
+
+augment_path() {
+  local extra
+  extra="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin"
+  extra="$extra:$HOME/.volta/bin"
+  extra="$extra:$HOME/.local/share/pnpm"
+  extra="$extra:$HOME/Library/pnpm"
+  extra="$extra:$HOME/.local/share/fnm/aliases/default/bin"
+  extra="$extra:$HOME/.fnm/aliases/default/bin"
+  extra="$extra:$HOME/.asdf/shims"
+  if [ -d "$HOME/.nvm/versions/node" ]; then
+    latest_node=$(ls -1 "$HOME/.nvm/versions/node" 2>/dev/null | sort -V | tail -1)
+    [ -n "$latest_node" ] && extra="$extra:$HOME/.nvm/versions/node/$latest_node/bin"
+  fi
+  extra="$extra:$HOME/.npm-global/bin"
+  extra="$extra:$HOME/.bun/bin"
+  extra="$extra:$HOME/.cargo/bin"
+  PATH="$PATH:$extra"
+  export PATH
+}
+augment_path
+
+detect_node_pm() {
+  [ -f "pnpm-lock.yaml" ] && { echo "pnpm"; return; }
+  [ -f "yarn.lock" ] && { echo "yarn"; return; }
+  { [ -f "bun.lockb" ] || [ -f "bun.lock" ]; } && { echo "bun"; return; }
+  [ -f "package-lock.json" ] && { echo "npm"; return; }
+  if [ -f "package.json" ] && devkit_have_jq; then
+    pm_field=$(jq -r '.packageManager // empty' package.json 2>/dev/null)
+    case "$pm_field" in
+      pnpm@*) echo "pnpm"; return ;;
+      yarn@*) echo "yarn"; return ;;
+      bun@*)  echo "bun"; return ;;
+      npm@*)  echo "npm"; return ;;
+    esac
+  fi
+  echo "npm"
+}
+
+cd "$DEVKIT_REPO_ROOT" || exit 0
+
+TEST_CMD=""
+TEST_LABEL=""
+RUNNER_BIN=""
+
+if [ -f "package.json" ] && devkit_have_jq; then
+  PM="$(detect_node_pm)"
+  for script in test:fast test:quick test:unit test; do
+    if jq -e ".scripts[\"$script\"]" package.json >/dev/null 2>&1; then
+      case "$PM" in
+        pnpm) TEST_CMD="pnpm run --silent $script"; RUNNER_BIN="pnpm" ;;
+        yarn) TEST_CMD="yarn --silent $script"; RUNNER_BIN="yarn" ;;
+        bun)  TEST_CMD="bun run --silent $script"; RUNNER_BIN="bun" ;;
+        *)    TEST_CMD="npm run --silent $script"; RUNNER_BIN="npm" ;;
+      esac
+      TEST_LABEL="$PM run $script"
+      break
+    fi
+  done
+fi
+
+if [ -z "$TEST_CMD" ]; then
+  if [ -f "pyproject.toml" ] && grep -qE '(\[tool\.pytest|\[tool\.poetry|pytest)' pyproject.toml 2>/dev/null; then
+    TEST_CMD="pytest -x --ff -q --no-header"
+    TEST_LABEL="pytest"
+    RUNNER_BIN="pytest"
+  elif [ -f "pytest.ini" ] || { [ -f "setup.cfg" ] && grep -qE '\[tool:pytest\]' setup.cfg 2>/dev/null; }; then
+    TEST_CMD="pytest -x --ff -q --no-header"
+    TEST_LABEL="pytest"
+    RUNNER_BIN="pytest"
+  elif [ -f "manage.py" ]; then
+    TEST_CMD="python manage.py test --failfast -v 0"
+    TEST_LABEL="manage.py test"
+    RUNNER_BIN="python"
+  fi
+fi
+
+# No test command detected → allow (don't block pushes in repos without tests)
+if [ -z "$TEST_CMD" ]; then
+  devkit_hook_log "$HOOK" allowed "no test framework detected"
+  exit 0
+fi
+
+# Fail-OPEN if runner binary missing (PATH issue, not user error)
+if [ -n "$RUNNER_BIN" ] && ! command -v "$RUNNER_BIN" >/dev/null 2>&1; then
+  devkit_warn "pre-push: can't find '$RUNNER_BIN' on PATH — failing open, push allowed"
+  printf '  Run the tests yourself before pushing: %s\n' "$TEST_CMD" >&2
+  printf '  Or silence persistently: touch .hermes/.devkit/prepush-skip\n' >&2
+  devkit_hook_log "$HOOK" allowed "runner '$RUNNER_BIN' not on PATH"
+  exit 0
+fi
+
+echo "[devkit] Running tests before push: $TEST_LABEL (timeout ${TIMEOUT}s — set DEVKIT_PREPUSH_SKIP=1 to skip)" >&2
+
+run_with_timeout() {
+  if command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "${TIMEOUT}s" bash -c "$TEST_CMD"
+  elif command -v timeout >/dev/null 2>&1; then
+    timeout "${TIMEOUT}s" bash -c "$TEST_CMD"
+  else
+    bash -c "$TEST_CMD" &
+    local pid=$!
+    (sleep "$TIMEOUT" && kill -TERM "$pid" 2>/dev/null) &
+    local watcher=$!
+    if wait "$pid"; then
+      kill -TERM "$watcher" 2>/dev/null
+      wait "$watcher" 2>/dev/null
+      return 0
+    else
+      local rc=$?
+      kill -TERM "$watcher" 2>/dev/null
+      wait "$watcher" 2>/dev/null
+      if ! kill -0 "$pid" 2>/dev/null; then
+        return "$rc"
+      fi
+      return 124
+    fi
+  fi
+}
+
+TMPOUT=$(mktemp -t devkit-prepush.XXXXXX)
+set +e
+run_with_timeout > "$TMPOUT" 2>&1
+RC=$?
+set -e
+
+if [ "$RC" = 0 ]; then
+  devkit_hook_log "$HOOK" allowed "tests passed ($TEST_LABEL)"
+  rm -f "$TMPOUT"
+  exit 0
+fi
+
+OUTPUT=$(tail -n 40 "$TMPOUT" 2>/dev/null)
+rm -f "$TMPOUT"
+
+if [ "$RC" = 127 ]; then
+  devkit_warn "pre-push: '$TEST_CMD' returned exit 127 (command not found) — failing open"
+  printf '  Last output:\n%s\n' "$OUTPUT" >&2
+  printf '  Silence persistently: touch .hermes/.devkit/prepush-skip\n' >&2
+  devkit_hook_log "$HOOK" allowed "exit 127 from runner — failing open"
+  exit 0
+fi
+
+if [ "$RC" = 124 ]; then
+  devkit_fail "Tests timed out after ${TIMEOUT}s ($TEST_LABEL). Push blocked."
+  printf '  Last output:\n%s\n' "$OUTPUT" >&2
+  printf '\n  Override: DEVKIT_PREPUSH_SKIP=1 git push ...\n' >&2
+  printf '  Or extend the timeout: DEVKIT_PREPUSH_TIMEOUT=300 git push ...\n' >&2
+  devkit_hook_log "$HOOK" blocked "timeout after ${TIMEOUT}s"
+  exit 1
+fi
+
+devkit_fail "Tests failed ($TEST_LABEL, exit $RC). Push blocked."
+printf '  Last output:\n%s\n' "$OUTPUT" >&2
+printf '\n  Fix the failing tests before pushing. If you must push WIP:\n' >&2
+printf '    DEVKIT_PREPUSH_SKIP=1 git push ...\n' >&2
+printf '  Or touch .hermes/.devkit/prepush-skip to silence this hook for this project.\n' >&2
+devkit_hook_log "$HOOK" blocked "tests failed (exit $RC)"
+exit 1

@@ -1,11 +1,14 @@
 #!/bin/bash
 # dat-devkit install script
-# Usage: ./install.sh <language...> [/path/to/project] [--target claude|codex|gemini] [--with <plugin>]... [--dry-run]
+# Usage: ./install.sh <language...> [/path/to/project] [--target claude|codex|gemini|hermes] [--with <plugin>]... [--dry-run]
 #
 # Targets:
 #   claude  (default) — .claude/ with rules, hooks, skills, agents, bin
 #   codex             — .codex/  with AGENTS.md + skill directories
 #   gemini            — .gemini/ with GEMINI.md + skill directories
+#   hermes            — .hermes/ with rules, agents, workflows, config,
+#                       AGENTS.md at repo root, and real git hooks symlinked
+#                       into .git/hooks/ (pre-commit, commit-msg, pre-push)
 #
 # Multiple languages are supported for polyglot projects:
 #   ./install.sh typescript python /path/to/project
@@ -49,15 +52,15 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --help|-h)
-      echo "Usage: ./install.sh <language...> [/path/to/project] [--target claude|codex|gemini] [--with <plugin>]... [--dry-run]"
+      echo "Usage: ./install.sh <language...> [/path/to/project] [--target claude|codex|gemini|hermes] [--with <plugin>]... [--dry-run]"
       echo ""
       echo "Languages: typescript, python (can specify multiple)"
-      echo "Targets:   claude (default), codex, gemini"
-      echo "Plugins:   gitlab, notion-prd (opt-in via --with, repeatable)"
+      echo "Targets:   claude (default), codex, gemini, hermes"
+      echo "Plugins:   gitlab, notion-prd (opt-in via --with, repeatable; claude target only)"
       echo ""
       echo "Options:"
       echo "  --target <name>   Target tool (default: claude)"
-      echo "  --with <plugin>   Install an optional plugin (repeatable)"
+      echo "  --with <plugin>   Install an optional plugin (repeatable; claude target only)"
       echo "  --dry-run         Preview what would be installed without writing"
       echo "  --help            Show this help"
       echo ""
@@ -65,6 +68,7 @@ while [ $# -gt 0 ]; do
       echo "  ./install.sh typescript                    # single language"
       echo "  ./install.sh typescript python              # polyglot project"
       echo "  ./install.sh typescript python --target codex"
+      echo "  ./install.sh typescript --target hermes     # Hermes Agent harness"
       echo "  ./install.sh typescript --with gitlab       # + GitLab MR plugin"
       echo "  ./install.sh python --with notion-prd       # + Notion PRD plugin"
       exit 0
@@ -92,16 +96,23 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ ${#LANGUAGES[@]} -eq 0 ]; then
-  echo "Usage: ./install.sh <language...> [/path/to/project] [--target claude|codex|gemini] [--with <plugin>]... [--dry-run]"
+  echo "Usage: ./install.sh <language...> [/path/to/project] [--target claude|codex|gemini|hermes] [--with <plugin>]... [--dry-run]"
   echo "Languages: typescript, python"
   echo "Multiple languages supported: ./install.sh typescript python"
-  echo "Supported targets: claude (default), codex, gemini"
-  echo "Optional plugins:  --with gitlab, --with notion-prd"
+  echo "Supported targets: claude (default), codex, gemini, hermes"
+  echo "Optional plugins:  --with gitlab, --with notion-prd  (claude target only)"
   exit 1
 fi
 
-if [ "$TARGET" != "claude" ] && [ "$TARGET" != "codex" ] && [ "$TARGET" != "gemini" ]; then
-  echo "Unknown target: $TARGET. Supported: claude, codex, gemini"
+if [ "$TARGET" != "claude" ] && [ "$TARGET" != "codex" ] && [ "$TARGET" != "gemini" ] && [ "$TARGET" != "hermes" ]; then
+  echo "Unknown target: $TARGET. Supported: claude, codex, gemini, hermes"
+  exit 1
+fi
+
+if [ ${#PLUGINS[@]} -gt 0 ] && [ "$TARGET" != "claude" ]; then
+  echo "Plugins (--with) are only supported for the 'claude' target." >&2
+  echo "  Requested target: $TARGET" >&2
+  echo "  Requested plugins: $(IFS=', '; echo "${PLUGINS[*]}")" >&2
   exit 1
 fi
 
@@ -529,10 +540,178 @@ install_gemini() {
   fi
 }
 
+# ── Target: Hermes Agent ────────────────────────────────────────────────────
+
+install_hermes() {
+  local dest="$PROJECT/.hermes"
+  local agents_md="$PROJECT/AGENTS.md"
+  echo "Installing dat-devkit ($LANG_LABEL) into $dest/ + $agents_md"
+
+  # ── Layout ──────────────────────────────────────────────────────────
+  # .hermes/
+  #   rules/         (common + language-specific, same shape as .claude/rules/)
+  #   agents/        (role briefs for delegate_task)
+  #   workflows/     (orchestration playbooks; Claude's "skills" equivalent)
+  #   git-hooks/     (source hooks symlinked into .git/hooks/)
+  #   bin/           (helper scripts)
+  #   devkit-plan.json
+  # AGENTS.md        (at repo root; Hermes's primary entry — like CLAUDE.md)
+
+  # Clean fully-managed dirs
+  run_or_preview "rm -rf .hermes/{rules,agents,workflows,git-hooks,bin}" \
+    "rm -rf \"$dest/rules\" \"$dest/agents\" \"$dest/workflows\" \"$dest/git-hooks\" \"$dest/bin\""
+  run_or_preview "mkdir -p .hermes/{rules,agents,workflows,git-hooks,bin,.devkit}" \
+    "mkdir -p \"$dest/rules\" \"$dest/agents\" \"$dest/workflows\" \"$dest/git-hooks\" \"$dest/bin\" \"$dest/.devkit\""
+
+  echo "-> Common rules..."
+  run_or_preview "cp harness/common/rules/* -> .hermes/rules/" \
+    "cp \"$SCRIPT_DIR/harness/common/rules/\"* \"$dest/rules/\""
+
+  # Language-specific rules into subdirectories (same convention as claude target)
+  for lang in "${LANGUAGES[@]}"; do
+    if [ -d "$SCRIPT_DIR/harness/$lang/rules" ]; then
+      echo "-> $lang rules..."
+      run_or_preview "mkdir + cp harness/$lang/rules/* -> .hermes/rules/$lang/" \
+        "mkdir -p \"$dest/rules/$lang\" && cp \"$SCRIPT_DIR/harness/$lang/rules/\"* \"$dest/rules/$lang/\""
+    fi
+  done
+
+  echo "-> Agents (role briefs)..."
+  run_or_preview "cp harness/hermes/agents/* -> .hermes/agents/" \
+    "cp \"$SCRIPT_DIR/harness/hermes/agents/\"*.md \"$dest/agents/\""
+
+  echo "-> Workflows..."
+  run_or_preview "cp harness/hermes/workflows/* -> .hermes/workflows/" \
+    "cp \"$SCRIPT_DIR/harness/hermes/workflows/\"*.md \"$dest/workflows/\""
+
+  echo "-> Git hook sources..."
+  run_or_preview "cp harness/hermes/git-hooks/* -> .hermes/git-hooks/" \
+    "cp \"$SCRIPT_DIR/harness/hermes/git-hooks/\"* \"$dest/git-hooks/\" && chmod +x \"$dest/git-hooks/\"pre-commit \"$dest/git-hooks/\"commit-msg \"$dest/git-hooks/\"pre-push"
+
+  echo "-> Bin (helper scripts)..."
+  run_or_preview "cp harness/common/bin/* -> .hermes/bin/" \
+    "for src in \"$SCRIPT_DIR/harness/common/bin/\"*; do [ -f \"\$src\" ] && cp \"\$src\" \"$dest/bin/\"; done && chmod +x \"$dest/bin/\"* 2>/dev/null || true"
+
+  echo "-> devkit-plan.json..."
+  if [ "$DRY_RUN" = true ]; then
+    echo "  [dry-run] copy devkit-plan.json (if not present)"
+  elif [ ! -f "$dest/devkit-plan.json" ]; then
+    cp "$SCRIPT_DIR/harness/common/devkit-plan.json" "$dest/devkit-plan.json"
+  else
+    echo "   (kept existing — edit to adjust git_workflow ticket format / protected branches)"
+  fi
+
+  # ── AGENTS.md at repo root ──────────────────────────────────────────
+  echo "-> AGENTS.md (repo root)..."
+  if [ "$DRY_RUN" = true ]; then
+    echo "  [dry-run] copy harness/hermes/AGENTS.md -> $agents_md (back up existing to AGENTS.md.bak)"
+  else
+    if [ -f "$agents_md" ] && ! cmp -s "$agents_md" "$SCRIPT_DIR/harness/hermes/AGENTS.md"; then
+      echo "   (existing AGENTS.md detected — backing up to AGENTS.md.bak)"
+      mv "$agents_md" "$agents_md.bak"
+    fi
+    cp "$SCRIPT_DIR/harness/hermes/AGENTS.md" "$agents_md"
+  fi
+
+  # ── Install git hooks as symlinks into .git/hooks/ ──────────────────
+  echo "-> Git hook installation..."
+  local git_dir
+  git_dir=$(cd "$PROJECT" && git rev-parse --git-dir 2>/dev/null || true)
+  if [ -z "$git_dir" ]; then
+    echo "   (not a git repository — skipping .git/hooks/ symlinks)"
+    echo "   Run 'git init' in $PROJECT then re-run this installer to wire hooks."
+  else
+    # git rev-parse --git-dir returns either '.git' (relative) or an absolute
+    # path (worktrees / submodules). Normalise to absolute.
+    case "$git_dir" in
+      /*) ;;
+      *) git_dir="$PROJECT/$git_dir" ;;
+    esac
+    local hooks_dir="$git_dir/hooks"
+    if [ "$DRY_RUN" = true ]; then
+      echo "  [dry-run] mkdir -p $hooks_dir"
+      echo "  [dry-run] symlink pre-commit, commit-msg, pre-push -> .hermes/git-hooks/<name>"
+    else
+      mkdir -p "$hooks_dir"
+      for hook in pre-commit commit-msg pre-push; do
+        local target="$hooks_dir/$hook"
+        local source_abs="$dest/git-hooks/$hook"
+        # If it's already a symlink pointing where we want, leave it alone.
+        if [ -L "$target" ] && [ "$(readlink "$target")" = "$source_abs" ]; then
+          continue
+        fi
+        # If a non-symlink file exists, back it up.
+        if [ -e "$target" ] && [ ! -L "$target" ]; then
+          mv "$target" "$target.bak"
+          echo "   (existing $hook hook backed up to $hook.bak)"
+        fi
+        # If it's a stale symlink, remove it.
+        if [ -L "$target" ]; then
+          rm "$target"
+        fi
+        ln -s "$source_abs" "$target"
+      done
+    fi
+  fi
+
+  # ── .gitignore additions ────────────────────────────────────────────
+  echo "-> .gitignore..."
+  if [ "$DRY_RUN" = true ]; then
+    echo "  [dry-run] append .hermes/.devkit/ and .devkit/ to .gitignore (if missing)"
+  else
+    local gi="$PROJECT/.gitignore"
+    touch "$gi"
+    for pat in ".hermes/.devkit/" ".devkit/"; do
+      if ! grep -qxF "$pat" "$gi" 2>/dev/null; then
+        # Add a section header if file is empty or doesn't already have devkit entries
+        if ! grep -q "devkit" "$gi" 2>/dev/null; then
+          { [ -s "$gi" ] && tail -c1 "$gi" | xxd 2>/dev/null | grep -q '0a' || printf '\n' >> "$gi"; } 2>/dev/null
+          printf '\n# dat-devkit (Hermes)\n' >> "$gi"
+        fi
+        printf '%s\n' "$pat" >> "$gi"
+      fi
+    done
+  fi
+
+  if [ "$DRY_RUN" = false ]; then
+    echo ""
+    echo "Done! dat-devkit (Hermes target) installed in $PROJECT/"
+    echo ""
+    echo "Languages: $LANG_LABEL"
+    echo ""
+    echo "Rules:"
+    find "$dest/rules/" -name '*.md' 2>/dev/null | sort | sed "s|$dest/rules/||" | sed 's/^/  /'
+    echo ""
+    echo "Agents:"
+    ls "$dest/agents/" 2>/dev/null | sed 's/^/  /'
+    echo ""
+    echo "Workflows:"
+    ls "$dest/workflows/" 2>/dev/null | sed 's/^/  /'
+    echo ""
+    if [ -n "${git_dir:-}" ]; then
+      echo "Git hooks (installed into ${git_dir}/hooks/):"
+      for hook in pre-commit commit-msg pre-push; do
+        if [ -L "${git_dir}/hooks/$hook" ]; then
+          echo "  $hook -> $(readlink "${git_dir}/hooks/$hook")"
+        fi
+      done
+      echo ""
+    fi
+    echo "Next:"
+    echo "  - Hermes will read AGENTS.md automatically when run inside $PROJECT."
+    echo "  - Git hooks enforce branch-name, secrets, and protected-branch rules on every commit/push."
+    echo "  - Customize git workflow in $dest/devkit-plan.json (git_workflow section)."
+  else
+    echo ""
+    echo "[dry-run] No files written."
+  fi
+}
+
 # ── Dispatch ─────────────────────────────────────────────────────────────────
 
 case "$TARGET" in
   claude) install_claude ;;
   codex)  install_codex ;;
   gemini) install_gemini ;;
+  hermes) install_hermes ;;
 esac

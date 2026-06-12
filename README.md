@@ -42,7 +42,7 @@ That writes a `.claude/` directory into your project containing the rules, hooks
 ## Install matrix
 
 ```
-./install.sh <language...> [/path/to/project] [--target claude|codex|gemini] [--with <plugin>]... [--dry-run]
+./install.sh <language...> [/path/to/project] [--target claude|codex|gemini|hermes] [--with <plugin>]... [--dry-run]
 ```
 
 ### Languages (multiple allowed for polyglot repos)
@@ -65,9 +65,11 @@ Language rules install into per-language subdirectories so they never overwrite 
 | `claude` (default) | `.claude/` with full harness | Rules, hooks, agents, skills, bin, settings |
 | `codex` | `.codex/AGENTS.md` + `.codex/<skill>/SKILL.md` | All rules concatenated into `AGENTS.md`; skills installed as Codex skill directories (hooks/agents are Claude-only and skipped) |
 | `gemini` | `.gemini/GEMINI.md` + `.gemini/<skill>/SKILL.md` | Same concatenated-rules bundle for the Gemini CLI, with the same skill-directory layout as Codex |
+| `hermes` | `.hermes/` + `AGENTS.md` at repo root + git hooks symlinked into `.git/hooks/` | Hermes Agent harness — same rules + agents + workflows, plus real git hooks (branch validation, staged-secret scan, conventional commits, protected-branch enforcement, force-push block, fast-test gate on push). See [harness/hermes/README.md](harness/hermes/README.md) for the full mapping from the Claude-Code target to Hermes. |
 
 ```bash
 ./install.sh typescript --target codex ~/path/to/project
+./install.sh typescript --target hermes ~/path/to/project
 ```
 
 Under the `codex` (and `gemini`) target, each core skill lands as `.codex/<skill>/SKILL.md` and each `--with` plugin's skills land in the same shape under `plugins/<name>/skills-codex/`. They are plain Markdown — Codex and Gemini pick them up automatically, no extra wiring needed.
@@ -317,8 +319,14 @@ dat-devkit/
 │   ├── typescript/
 │   │   ├── rules/*.md          # TS coding-style, type-safety, testing, security, graphql
 │   │   └── hooks/              # post-write-graphql.sh + hooks-extend.json
-│   └── python/
-│       └── rules/*.md          # Python coding-style, type-safety, testing, security
+│   ├── python/
+│   │   └── rules/*.md          # Python coding-style, type-safety, testing, security
+│   └── hermes/                 # Hermes Agent target
+│       ├── AGENTS.md           # repo-root entry installed by --target hermes
+│       ├── agents/*.md         # role briefs for delegate_task
+│       ├── workflows/*.md      # feature, bugfix, review, audit, pr, tdd, diagnose
+│       ├── git-hooks/          # pre-commit, commit-msg, pre-push (real git hooks)
+│       └── README.md           # Claude→Hermes mapping
 └── plugins/
     ├── README.md
     ├── gitlab/                 # /gitlab-pr skill (opt-in) — skills/ for Claude, skills-codex/ for codex/gemini
