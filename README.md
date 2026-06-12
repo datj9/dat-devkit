@@ -13,7 +13,7 @@ Drop it into any repo with one command and every Claude Code session in that pro
 | **Rules** | 13 common + TypeScript + Python | Coding style, naming, paradigms, design principles, testing, security, git workflow, code review, agent behavior, context hygiene, worktrees, dangerous-action guardrails. Language layers override common where they conflict. |
 | **Hooks** | 13 | Guards and automations fired on tool events — block dangerous bash, block credential writes, block pushes to protected branches, run tests before push, scan for secrets before commit, validate branch/commit format, lint on write, monitor context, remind about PR review, resume/track workflow, auth check. |
 | **Agents** | 5 | `planner`, `coder`, `tester`, `reviewer`, `security` — each with model routing (deep-reasoning models for planning/review, faster models for mechanical work). |
-| **Skills** | 7 core | `/feature`, `/bugfix`, `/review`, `/audit`, `/pr`, `/tdd`, `/diagnose`. |
+| **Skills** | 15 core | Full engineering loop — align (`/grill`, `/prd`, `/to-issues`) → execute (`/feature`, `/bugfix`, `/tdd`, `/diagnose`) → verify & ship (`/review`, `/audit`, `/pr`) → maintain (`/zoom-out`, `/improve-architecture`, `/triage`, `/handoff`, `/worktree`). |
 | **Plugins** | 2 optional | `gitlab` (MR creation via `glab`), `notion-prd` (write PRDs in Notion). Opt-in with `--with`. |
 
 Everything is plain files — Markdown rules, Bash hooks, JSON settings. No runtime, no daemon, no lock-in. Read any of it.
@@ -63,12 +63,14 @@ Language rules install into per-language subdirectories so they never overwrite 
 | Target | Output | Notes |
 |---|---|---|
 | `claude` (default) | `.claude/` with full harness | Rules, hooks, agents, skills, bin, settings |
-| `codex` | `.codex/AGENTS.md` | All rules concatenated into one instruction file (hooks/skills/agents are Claude-only and skipped) |
-| `gemini` | `.gemini/GEMINI.md` | Same concatenated-rules bundle for the Gemini CLI |
+| `codex` | `.codex/AGENTS.md` + `.codex/<skill>/SKILL.md` | All rules concatenated into `AGENTS.md`; skills installed as Codex skill directories (hooks/agents are Claude-only and skipped) |
+| `gemini` | `.gemini/GEMINI.md` + `.gemini/<skill>/SKILL.md` | Same concatenated-rules bundle for the Gemini CLI, with the same skill-directory layout as Codex |
 
 ```bash
 ./install.sh typescript --target codex ~/path/to/project
 ```
+
+Under the `codex` (and `gemini`) target, each core skill lands as `.codex/<skill>/SKILL.md` and each `--with` plugin's skills land in the same shape under `plugins/<name>/skills-codex/`. They are plain Markdown — Codex and Gemini pick them up automatically, no extra wiring needed.
 
 ### Plugins (`--with`, repeatable)
 
@@ -131,26 +133,65 @@ Project configuration lives in `.claude/devkit-plan.json`. It is created on firs
 ## Skills
 
 Type the slash command in Claude Code, or just describe the task and the skill auto-triggers.
+The skills compose into the full engineering loop:
+**align → specify → decompose → execute → verify → ship → maintain → triage → hand off.**
+
+### Align & specify
+
+| Skill | Use it for |
+|---|---|
+| `/grill` | Relentless one-question-at-a-time interview that stress-tests a plan **before** any code — the fix for agent misalignment. |
+| `/prd` | Synthesize the conversation (ideally after `/grill`) into `.devkit/prd.md`; optionally open it as a GitHub issue. |
+| `/to-issues` | Decompose a PRD/plan into many thin **vertical-slice** GitHub issues, labeled AFK/HITL and sequenced by dependency. |
+
+### Execute
 
 | Skill | Use it for |
 |---|---|
 | `/feature` | Full feature flow: plan → code → test → review. Orchestrates the agents end to end. |
 | `/bugfix` | Reproduce → fix → test → review for a single defect. |
-| `/review` | Structured code review of the current diff; auto-escalates to a security pass when auth/PII is touched. |
-| `/audit` | Security audit of the codebase + dependency vulnerability scan. |
-| `/pr` | Guided branch → commit → PR creation following your `devkit-plan.json` conventions (GitHub `gh` by default). |
 | `/tdd` | Test-first workflow: red → green → refactor, enforcing coverage. |
 | `/diagnose` | Systematic root-cause investigation for a failing test, flaky behavior, or confusing error. |
 
+### Verify & ship
+
+| Skill | Use it for |
+|---|---|
+| `/review` | Structured code review of the current diff; auto-escalates to a security pass when auth/PII is touched. |
+| `/audit` | Security audit of the codebase + dependency vulnerability scan. |
+| `/pr` | Guided branch → commit → PR creation following your `devkit-plan.json` conventions (GitHub `gh` by default). |
+
+### Understand & maintain
+
+| Skill | Use it for |
+|---|---|
+| `/zoom-out` | Map an unfamiliar area by going **up** a layer; persists durable domain terms to a project-root `CONTEXT.md`. |
+| `/improve-architecture` | Find shallow-module / ball-of-mud friction, propose deepening refactors, optionally record an ADR. |
+| `/triage` | Move GitHub issues through a triage state machine into actionable, labeled work with agent briefs. |
+| `/handoff` | Compact the session into a temp-dir handoff doc a fresh agent can pick up cold. |
+| `/worktree` | Create a git worktree and install the harness into it — parallel work with isolated workflow state. |
+
 ```text
+/grill I want to add multi-tenant billing
+/prd
+/to-issues
 /feature add a rate limiter to the login endpoint
 /bugfix login returns 500 when email is missing
+/tdd parse ISO-8601 durations
+/diagnose why does the cache test fail only in CI
 /review
 /audit
 /pr
-/tdd parse ISO-8601 durations
-/diagnose why does the cache test fail only in CI
+/zoom-out how does the payments subsystem fit together
+/improve-architecture the order module is a mess
+/triage
+/handoff finish the billing slice next session
+/worktree make a worktree for the billing refactor
 ```
+
+Several skills share a project-root **`CONTEXT.md`** — a small, human-maintained glossary
+of the project's domain language — so specs, issues, and reviews all speak your terms
+instead of generic boilerplate.
 
 ---
 
@@ -183,11 +224,17 @@ Plugins are optional, self-contained integrations with a specific tool, kept out
 
 ```
 plugins/<name>/
-├── plugin.json               # manifest
-├── skills/<skill>/SKILL.md   # (optional) skills it adds
-├── rules/*.md                # (optional) rules it adds
-└── hooks/*.sh                # (optional) hooks it adds
+├── plugin.json                  # manifest
+├── skills/<skill>/SKILL.md      # Claude target: skills it adds
+├── skills-codex/<skill>/SKILL.md# codex / gemini targets: same skills, codex-shaped
+├── rules/*.md                   # (optional) rules it adds
+└── hooks/*.sh                   # (optional) hooks it adds
 ```
+
+Skills are duplicated per target because Claude skills use the Claude frontmatter
+(`disable-model-invocation`, model routing, sub-agent dispatch) which doesn't
+apply to Codex/Gemini. The `codex` and `gemini` versions are stripped down to
+plain Markdown that any tool can pick up.
 
 ### `plugin.json` schema
 
@@ -215,6 +262,9 @@ plugins/<name>/
 |---|---|---|
 | `gitlab` | `/gitlab-pr` skill (GitLab MR creation) | `glab` CLI or a GitLab MCP server |
 | `notion-prd` | `/prd-authoring` skill (write PRDs in Notion) | Notion MCP server + integration token |
+
+Each plugin ships both a Claude version (`skills/<name>/SKILL.md`) and a
+codex/gemini version (`skills-codex/<name>/SKILL.md`).
 
 ### Writing your own
 
@@ -255,11 +305,15 @@ dat-devkit/
 │   │   ├── settings.json       # hook wiring
 │   │   ├── settings.local.json # statusline (engineer-local override)
 │   │   ├── devkit-plan.json    # git workflow + token budgets (kept on update)
-│   │   ├── rules/*.md          # 13 common rules
-│   │   ├── hooks/*.sh          # 13 hooks + _lib.sh
+│   │   ├── rules/*.md          # common rules (incl. worktree hygiene)
+│   │   ├── hooks/*.sh          # hooks + _lib.sh
 │   │   ├── agents/*.md         # planner, coder, tester, reviewer, security
-│   │   ├── skills/             # feature, bugfix, review, audit, pr, tdd, diagnose
-│   │   └── bin/                # statusline, doctor, state, usage scripts
+│   │   ├── skills/             # Claude-target skills (15): align → execute → ship → maintain
+│   │   │   └── _shared/        # github-access.md, context-doc.md references
+│   │   └── bin/                # statusline, doctor, state, worktree, usage scripts
+│   ├── codex/                  # codex/gemini-target skills (same set, in codex shape)
+│   │   ├── _shared/            # github-access.md, context-doc.md references
+│   │   └── skills/<name>/SKILL.md
 │   ├── typescript/
 │   │   ├── rules/*.md          # TS coding-style, type-safety, testing, security, graphql
 │   │   └── hooks/              # post-write-graphql.sh + hooks-extend.json
@@ -267,8 +321,8 @@ dat-devkit/
 │       └── rules/*.md          # Python coding-style, type-safety, testing, security
 └── plugins/
     ├── README.md
-    ├── gitlab/                 # /gitlab-pr skill (opt-in)
-    └── notion-prd/             # /prd-authoring skill (opt-in)
+    ├── gitlab/                 # /gitlab-pr skill (opt-in) — skills/ for Claude, skills-codex/ for codex/gemini
+    └── notion-prd/             # /prd-authoring skill (opt-in) — same shape
 ```
 
 ---
